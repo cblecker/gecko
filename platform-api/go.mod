@@ -12,7 +12,7 @@ require (
 	github.com/open-feature/go-sdk v1.20.1
 	github.com/open-feature/go-sdk-contrib/providers/flagd v0.8.1
 	github.com/openshift-online/gecko/orlop v0.1.0
-	golang.org/x/text v0.44.0
+	golang.org/x/text v0.45.0
 	k8s.io/apiextensions-apiserver v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/apiserver v0.37.4
