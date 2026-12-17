@@ -28,10 +28,19 @@ var errInvalidAuthorizationBindingPolicy = errors.New("authorization binding pol
 // for the same role cannot accidentally share conditions or principals when
 // condition-aware authorization is added.
 func GeneratePolicySet(ctx context.Context, stores Stores) (*cedar.PolicySet, error) {
-	return generatePolicySet(ctx, stores, logr.Discard())
+	snapshot, err := generateSnapshot(ctx, stores, logr.Discard())
+	if err != nil {
+		return nil, err
+	}
+	return snapshot.policies, nil
 }
 
-func generatePolicySet(ctx context.Context, stores Stores, logger logr.Logger) (*cedar.PolicySet, error) {
+// generateSnapshot builds the Cedar policy set and the per-subject index
+// from one read of the authorization stores. Bindings that fail to install
+// are skipped and logged; only effective bindings are recorded in the
+// index, so every served entry is a live grant from the same build
+// enforcement uses.
+func generateSnapshot(ctx context.Context, stores Stores, logger logr.Logger) (*authzSnapshot, error) {
 	roles, err := listRoles(ctx, stores)
 	if err != nil {
 		return nil, fmt.Errorf("list Roles: %w", err)
@@ -62,6 +71,7 @@ func generatePolicySet(ctx context.Context, stores Stores, logger logr.Logger) (
 	})
 
 	policies := cedar.NewPolicySet()
+	bySubject := make(map[string][]ResolvedBinding, len(bindings))
 	invalidPolicyCount := 0
 	for _, binding := range bindings {
 		permissions, err := permissionsForBinding(binding, rolesByNamespace, platformRolesByName)
@@ -85,6 +95,13 @@ func generatePolicySet(ctx context.Context, stores Stores, logger logr.Logger) (
 			continue
 		}
 		policies.Add(policyID, policy)
+		bySubject[binding.Spec.Subject] = append(bySubject[binding.Spec.Subject], ResolvedBinding{
+			Namespace:   binding.Namespace,
+			Name:        binding.Name,
+			RoleRef:     binding.Spec.RoleRef,
+			Permissions: permissions,
+			Conditions:  binding.Spec.Conditions,
+		})
 	}
 	if invalidPolicyCount > 0 {
 		logger.Error(errInvalidAuthorizationBindingPolicy, "skipped invalid authorization binding policies",
@@ -93,7 +110,7 @@ func generatePolicySet(ctx context.Context, stores Stores, logger logr.Logger) (
 		)
 	}
 
-	return policies, nil
+	return &authzSnapshot{policies: policies, bySubject: bySubject}, nil
 }
 
 // Only structured requirements affect authorization. At this pre-preview cutover,
@@ -154,13 +171,13 @@ func permissionsForBinding(binding privatev1.RoleBinding, roles map[string]priva
 		if !ok {
 			return nil, fmt.Errorf("RoleBinding %s/%s references missing PlatformRole %q", binding.Namespace, binding.Name, binding.Spec.RoleRef.Name)
 		}
-		permissions = append(permissions, role.Spec.Permissions...)
+		permissions = role.Spec.Permissions
 	case "Role":
 		role, ok := roles[binding.Namespace+"/"+binding.Spec.RoleRef.Name]
 		if !ok {
 			return nil, fmt.Errorf("RoleBinding %s/%s references missing Role %q", binding.Namespace, binding.Name, binding.Spec.RoleRef.Name)
 		}
-		permissions = append(permissions, role.Spec.Permissions...)
+		permissions = role.Spec.Permissions
 	default:
 		return nil, fmt.Errorf("RoleBinding %s/%s has unsupported roleRef.kind %q", binding.Namespace, binding.Name, binding.Spec.RoleRef.Kind)
 	}

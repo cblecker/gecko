@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/go-logr/logr"
@@ -75,6 +77,23 @@ func Middleware(authorizer *Authorizer, logger logr.Logger, resources []types.Re
 			if err != nil {
 				requestLogger.Info("authorization denied", "method", r.Method, "reason", authorizationReasonInvalidPath)
 				writeForbidden(w)
+				return
+			}
+			if requestInfo.namespace == "" && requestInfo.plural == "selfsubjectbindings" && !requestInfo.named {
+				// SelfSubjectBindings are a derived, cluster-scoped read-only
+				// view of the caller's own RoleBindings. Any authenticated
+				// principal may call list; the derived store returns only
+				// bindings whose subject is the caller. Named single
+				// resources do not exist: the path parser rejects them as
+				// cluster-wide named resources, namespaced paths are
+				// rejected here, and the middleware constrains the verb
+				// set only. The request-contract checks also run in
+				// SelfSubjectBindingsMiddleware, installed unconditionally,
+				// so they hold when Cedar enforcement is disabled.
+				if rejectSelfSubjectBindingsRequest(w, r, requestLogger) {
+					return
+				}
+				next.ServeHTTP(w, r)
 				return
 			}
 			if requestInfo.namespace == "" {
@@ -153,16 +172,19 @@ func parseRequestPath(rawPath string) (parsedRequest, error) {
 
 	if i < len(parts) {
 		if i+1 != len(parts) || parts[i] == "" {
-			return parsedRequest{}, fmt.Errorf("invalid resource path")
+			// Keep the partial parse: callers deciding policy for a
+			// malformed path may still need the parsed plural.
+			return result, fmt.Errorf("invalid resource path")
 		}
 		result.named = true
 		i++
 	}
 	if i != len(parts) {
-		return parsedRequest{}, fmt.Errorf("invalid resource path")
+		return result, fmt.Errorf("invalid resource path")
 	}
 	if result.namespace == "" && result.named {
-		return parsedRequest{}, fmt.Errorf("cluster-wide named resources are not public")
+		// Keep the partial parse: the plural is already known.
+		return result, fmt.Errorf("cluster-wide named resources are not public")
 	}
 	return result, nil
 }
@@ -197,8 +219,23 @@ func handleListAuthorization(
 }
 
 func itemFilter(authorizer *Authorizer, email string, action Action, resourcePlural, method string, failures *listAuthorizationFailures) storage.ItemFilter {
+	// A list evaluates one item filter per candidate object; pin the
+	// caller's authorization view (entity graph + policy set from one
+	// snapshot generation) once per request instead of rebuilding it for
+	// every object.
+	var (
+		once     sync.Once
+		view     *authorizationView
+		viewable bool
+	)
+	viewFor := func() (*authorizationView, bool) {
+		once.Do(func() {
+			view, viewable = authorizer.ViewFor(email)
+		})
+		return view, viewable
+	}
 	return func(ctx context.Context, object client.Object) (bool, error) {
-		switch authorizeListItem(ctx, authorizer, email, action, resourcePlural, method, object) {
+		switch authorizeListItem(ctx, authorizer, email, viewFor, action, resourcePlural, method, object) {
 		case listItemAuthorizationAllowed:
 			return true, nil
 		case listItemAuthorizationContextBuildFailed:
@@ -222,7 +259,7 @@ const (
 	listItemAuthorizationPolicyEvaluationFailed
 )
 
-func authorizeListItem(ctx context.Context, authorizer *Authorizer, email string, action Action, resourcePlural, method string, object client.Object) listItemAuthorizationOutcome {
+func authorizeListItem(_ context.Context, authorizer *Authorizer, email string, viewFor func() (*authorizationView, bool), action Action, resourcePlural, method string, object client.Object) listItemAuthorizationOutcome {
 	if object == nil || object.GetNamespace() == "" {
 		return listItemAuthorizationContextBuildFailed
 	}
@@ -230,7 +267,13 @@ func authorizeListItem(ctx context.Context, authorizer *Authorizer, email string
 	if err != nil {
 		return listItemAuthorizationContextBuildFailed
 	}
-	allowed, err := authorizer.AuthorizeWithContext(ctx, email, action, object.GetNamespace(), requestContext)
+	// No view (unloaded or nil authorizer): fail closed as a plain deny,
+	// matching AuthorizeWithContext's no-snapshot behavior.
+	view, ok := viewFor()
+	if !ok {
+		return listItemAuthorizationDenied
+	}
+	allowed, err := authorizer.authorizeWith(email, view, action, object.GetNamespace(), requestContext)
 	if err != nil {
 		return listItemAuthorizationPolicyEvaluationFailed
 	}
@@ -286,8 +329,100 @@ func isMetadataPath(requestPath string) bool {
 	return len(parts) == 2 && parts[0] == "apis" || len(parts) == 3 && parts[0] == "apis"
 }
 
+// SelfSubjectBindingsMiddleware enforces the derived resource's request
+// contract — collection GET only, no named or namespaced paths, no
+// selectors — independently of Cedar enforcement. Install it
+// unconditionally in the public middleware chain: authorization can be
+// disabled by flag or configuration, and the contract must hold either
+// way. authz.Middleware applies the same checks before Cedar evaluation
+// as defense in depth.
+func SelfSubjectBindingsMiddleware(logger logr.Logger) func(http.Handler) http.Handler {
+	if logger.GetSink() == nil {
+		logger = logr.Discard()
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requestLogger := logger.WithValues("requestID", uuid.NewString())
+			w.Header().Set(constants.HeaderRequestID, uuid.NewString())
+
+			requestInfo, err := parseRequestPath(r.URL.Path)
+			if err != nil {
+				// A malformed path naming selfsubjectbindings is not part
+				// of the contract (for example a named entry): fail closed
+				// instead of falling through to the router.
+				if requestInfo.plural == "selfsubjectbindings" {
+					requestLogger.Info("request denied", "reason", authorizationReasonInvalidPath)
+					writeForbidden(w)
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+			if requestInfo.plural != "selfsubjectbindings" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if requestInfo.namespace != "" || requestInfo.named {
+				requestLogger.Info("request denied", "reason", authorizationReasonUnsupportedOperation)
+				writeForbidden(w)
+				return
+			}
+			if rejectSelfSubjectBindingsRequest(w, r, requestLogger) {
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// rejectSelfSubjectBindingsRequest rejects verbs and selectors that the
+// derived resource does not support. It reports whether the request was
+// answered; callers serve next only when it returns false.
+func rejectSelfSubjectBindingsRequest(w http.ResponseWriter, r *http.Request, requestLogger logr.Logger) bool {
+	if r.Method != http.MethodGet {
+		requestLogger.Info("request denied", "method", r.Method, "reason", authorizationReasonUnsupportedOperation)
+		writeForbidden(w)
+		return true
+	}
+	// Derived entries carry no labels and support no field filters.
+	// Reject the selectors so callers get 400 rather than a silently
+	// unfiltered list; the store also fails closed for any path that
+	// reaches it with filters. Every value must be checked: the router
+	// reads only the first one, so a repeated parameter could otherwise
+	// hide a filter behind an empty first value.
+	query := r.URL.Query()
+	if hasQueryValue(query, constants.QueryParamLabelSelector) ||
+		hasQueryValue(query, "fieldSelector") ||
+		hasQueryValue(query, constants.QueryParamShardIndex) ||
+		hasQueryValue(query, constants.QueryParamShardCount) {
+		writeBadRequest(w, requestLogger, "label, field, and shard selectors are not supported for selfsubjectbindings")
+		return true
+	}
+	return false
+}
+
 func writeForbidden(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusForbidden)
 	_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+}
+
+func writeBadRequest(w http.ResponseWriter, logger logr.Logger, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	if _, err := w.Write([]byte(`{"error":"` + message + `"}`)); err != nil {
+		logger.Error(err, "failed to write bad-request response")
+	}
+}
+
+// hasQueryValue reports whether the key carries at least one non-empty
+// value. url.Values.Get only inspects the first value, so a repeated
+// parameter could hide a filter behind an empty first value.
+func hasQueryValue(query url.Values, key string) bool {
+	for _, value := range query[key] {
+		if value != "" {
+			return true
+		}
+	}
+	return false
 }

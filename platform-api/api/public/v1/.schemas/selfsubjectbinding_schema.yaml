@@ -1,0 +1,93 @@
+properties:
+  apiVersion:
+    description: |-
+      APIVersion defines the versioned schema of this representation of an object.
+      Servers should convert recognized schemas to the latest internal value, and
+      may reject unrecognized values.
+      More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+    type: string
+  kind:
+    description: |-
+      Kind is a string value representing the REST resource this object represents.
+      Servers may infer this from the endpoint the client submits requests to.
+      Cannot be updated.
+      In CamelCase.
+      More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+    type: string
+  metadata:
+    type: object
+  spec:
+    description: SelfSubjectBindingSpec mirrors the bound RoleBinding's spec as stored.
+    properties:
+      conditions:
+        items:
+          description: RoleBindingRequirement narrows the target objects accessible
+            through a binding.
+          properties:
+            key:
+              description: |-
+                RoleBindingConditionKey selects a normalized target attribute.
+                The name key requires explicit metadata.name; generateName alone cannot match.
+                An independent grant without a name requirement may allow name generation.
+              enum:
+              - name
+              - region
+              type: string
+            operator:
+              description: RoleBindingConditionOperator determines membership in the
+                value alternatives.
+              enum:
+              - In
+              - NotIn
+              type: string
+            values:
+              items:
+                minLength: 1
+                type: string
+              minItems: 1
+              type: array
+              x-kubernetes-list-type: atomic
+          required:
+          - key
+          - operator
+          - values
+          type: object
+        maxItems: 4096
+        type: array
+        x-kubernetes-list-type: atomic
+      roleRef:
+        description: |-
+          RoleRef identifies either a cluster-scoped PlatformRole or a namespaced
+          Role. APIGroup is explicit so references cannot silently cross API groups.
+        properties:
+          apiGroup:
+            type: string
+          kind:
+            type: string
+          name:
+            type: string
+        required:
+        - apiGroup
+        - kind
+        - name
+        type: object
+    required:
+    - roleRef
+    type: object
+  status:
+    description: |-
+      SelfSubjectBindingStatus carries what the server worked out for the
+      binding: the complete permission set it grants.
+    properties:
+      permissions:
+        items:
+          type: string
+        maxItems: 10000
+        type: array
+        x-kubernetes-list-type: set
+    required:
+    - permissions
+    type: object
+required:
+- spec
+type: object
