@@ -177,6 +177,8 @@ type errTransport struct {
 	applyErr         error
 	applyResult      *transport.Status
 	applyCalls       []mock.ApplyCall
+	observeErr       error
+	getStatusErr     error
 	deleteErr        error
 	deleteStatus     *transport.DeleteStatus
 	deleteStatusErr  error
@@ -188,13 +190,16 @@ func (e *errTransport) Apply(_ context.Context, targetCluster, groupKey string, 
 	return e.applyResult, e.applyErr
 }
 func (e *errTransport) Observe(_ context.Context, _, _ string, _ []transport.ResourceRef) error {
-	return nil
+	return e.observeErr
 }
 func (e *errTransport) ReleaseObserved(_ context.Context, _, _ string) error {
 	return nil
 }
 func (e *errTransport) GetStatus(_ context.Context, _, _ string) (*transport.Status, error) {
-	return nil, nil
+	if e.getStatusErr != nil {
+		return nil, e.getStatusErr
+	}
+	return &transport.Status{}, nil
 }
 func (e *errTransport) Delete(_ context.Context, _, _ string) error { return e.deleteErr }
 func (e *errTransport) GetDeleteStatus(_ context.Context, _, _ string) (*transport.DeleteStatus, error) {
@@ -225,6 +230,50 @@ func mustClusterGroupKey(namespace, clusterName string) string {
 		panic(err)
 	}
 	return key
+}
+
+// cpNamespaceRef returns the control-plane namespace ResourceRef the
+// reconciler is expected to enqueue for a cluster: a core/v1 cluster-scoped
+// namespace named "clusters-<uid>-<safeName>".
+func cpNamespaceRef(cluster *privatev1.Cluster) transport.ResourceRef {
+	safeName := cluster.Spec.SafeName
+	if safeName == "" {
+		safeName = privatev1.DefaultSafeName(cluster.Name, cluster.UID)
+	}
+	return transport.ResourceRef{
+		Version:  "v1",
+		Resource: "namespaces",
+		Name:     fmt.Sprintf("clusters-%s-%s", cluster.UID, safeName),
+	}
+}
+
+// observeCPNamespace simulates a previous reconcile whose absence gate
+// registered the control-plane namespace read request, which kube-applier-gcp
+// has not reported on yet.
+func observeCPNamespace(t *testing.T, tr *mock.Client, cluster *privatev1.Cluster) {
+	t.Helper()
+	require.NoError(t, tr.Observe(context.Background(),
+		cluster.Status.PlacementResult.ManagementClusterName,
+		mustClusterGroupKey(cluster.Namespace, cluster.Name),
+		[]transport.ResourceRef{cpNamespaceRef(cluster)}))
+}
+
+// confirmCPNamespaceAbsent simulates kube-applier-gcp reporting a successful
+// read of the cluster's control-plane namespace that found no live object.
+func confirmCPNamespaceAbsent(t *testing.T, tr *mock.Client, cluster *privatev1.Cluster) {
+	t.Helper()
+	tr.ConfirmAbsent(cluster.Status.PlacementResult.ManagementClusterName,
+		mustClusterGroupKey(cluster.Namespace, cluster.Name),
+		[]transport.ResourceRef{cpNamespaceRef(cluster)})
+}
+
+// observeCPNamespaceAbsent simulates the state the absence gate waits for: a
+// previous reconcile registered the control-plane namespace read request and
+// kube-applier-gcp has since confirmed the namespace is gone.
+func observeCPNamespaceAbsent(t *testing.T, tr *mock.Client, cluster *privatev1.Cluster) {
+	t.Helper()
+	observeCPNamespace(t, tr, cluster)
+	confirmCPNamespaceAbsent(t, tr, cluster)
 }
 
 // conflictErr returns a Kubernetes conflict error.
@@ -1180,8 +1229,11 @@ func TestReconcile_AddFinalizer_UpdateError(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestReconcile_Deletion_HappyPath verifies the async deletion flow:
-// 1. First reconcile: calls transport.Delete, requeues
-// 2. Second reconcile: polls GetDeleteStatus (returns AllSuccessful=true), cleans up, removes finalizer
+//  1. First reconcile: calls transport.Delete, requeues
+//  2. Once the tracked desires succeed, the absence gate registers the
+//     control-plane namespace read request and requeues
+//  3. While the namespace is not confirmed absent, the finalizer stays on
+//  4. Once its absence is confirmed, the next reconcile removes the finalizer
 func TestReconcile_Deletion_HappyPath(t *testing.T) {
 	clusterID := "cluster-abc"
 	mcName := "mc-cluster-1"
@@ -1214,17 +1266,39 @@ func TestReconcile_Deletion_HappyPath(t *testing.T) {
 	require.Equal(t, groupKey, tr.DeleteCalls[0].GroupKey)
 	require.False(t, storeClient.updateCalled, "finalizer not removed yet")
 
-	// Simulate kube-applier-gcp completing deletion.
+	// Simulate kube-applier-gcp completing the tracked deletions.
 	tr.DeleteStatusOverrides[key] = &transport.DeleteStatus{AllSuccessful: true, TotalCount: 5, PendingCount: 0, ApplyDesiresCount: 0}
 
-	// Second reconcile: check status, cleanup, remove finalizer.
+	// Second reconcile: cleanup runs and the absence gate registers the
+	// control-plane namespace read request.
 	storeClient.updateCalled = false // reset
 	result, err = r.Reconcile(context.Background(), clusterReq(clusterID))
 	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter, "should requeue after registering the control-plane namespace read request")
+	require.Len(t, tr.ObserveCalls, 1)
+	require.Equal(t, mcName, tr.ObserveCalls[0].TargetCluster)
+	require.Equal(t, groupKey, tr.ObserveCalls[0].GroupKey)
+	require.Equal(t, []transport.ResourceRef{cpNamespaceRef(cluster)}, tr.ObserveCalls[0].Refs)
+	require.False(t, storeClient.updateCalled, "finalizer not removed yet")
+
+	// The control-plane namespace is not confirmed absent — the finalizer stays on.
+	result, err = r.Reconcile(context.Background(), clusterReq(clusterID))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.Len(t, tr.ObserveCalls, 1, "a registered read request must not be re-registered")
+	require.False(t, storeClient.updateCalled, "finalizer must stay while the control-plane namespace is not confirmed absent")
+
+	// Simulate kube-applier-gcp confirming the namespace is gone.
+	confirmCPNamespaceAbsent(t, tr, cluster)
+
+	// Final reconcile: release observed targets, remove finalizer.
+	result, err = r.Reconcile(context.Background(), clusterReq(clusterID))
+	require.NoError(t, err)
 	require.Zero(t, result.RequeueAfter)
-	require.Len(t, tr.CleanupDeleteDesiresCalls, 1, "should cleanup DeleteDesires")
+	require.Len(t, tr.CleanupDeleteDesiresCalls, 3, "cleanup runs on every reconcile past the delete wait")
 	require.Equal(t, mcName, tr.CleanupDeleteDesiresCalls[0].TargetCluster)
 	require.Equal(t, groupKey, tr.CleanupDeleteDesiresCalls[0].GroupKey)
+	require.Len(t, tr.ReleaseObservedCalls, 1, "the gate's read request is released with the finalizer")
 
 	require.True(t, storeClient.updateCalled, "expected Update to remove finalizer")
 	updated := storeClient.updated.(*privatev1.Cluster)
@@ -1418,6 +1492,9 @@ func TestReconcile_Deletion_RecordsNodePoolWait(t *testing.T) {
 		AllSuccessful: true,
 		TotalCount:    5,
 	}
+	// The control-plane namespace absence is already confirmed, so the reconcile
+	// passes the gate and reaches the NodePool wait.
+	observeCPNamespaceAbsent(t, tr, cluster)
 	r, storeClient := buildReconciler(t, cluster, nil, tr, nil, func(m *mockStoreClient) {
 		m.nodePools = []privatev1.NodePool{
 			{ObjectMeta: metav1.ObjectMeta{Name: "workers", Namespace: cluster.Namespace, DeletionTimestamp: &now}, Spec: privatev1.NodePoolSpec{ClusterID: cluster.Name}},
@@ -1484,6 +1561,9 @@ func TestReconcile_Deletion_NodePoolsBlockFinalizerRemoval(t *testing.T) {
 		AllSuccessful: true,
 		TotalCount:    5,
 	}
+	// The control-plane namespace absence is already confirmed, so the reconcile
+	// passes the gate and blocks on the NodePool wait.
+	observeCPNamespaceAbsent(t, tr, cluster)
 	r, storeClient := buildReconciler(t, cluster, nil, tr, nil, func(m *mockStoreClient) {
 		m.nodePools = []privatev1.NodePool{
 			{ObjectMeta: metav1.ObjectMeta{Name: "matching", Namespace: cluster.Namespace}, Spec: privatev1.NodePoolSpec{ClusterID: cluster.Name}},
@@ -1705,15 +1785,232 @@ func TestReconcile_Deletion_RemoveFinalizerError(t *testing.T) {
 	require.Equal(t, 15*time.Second, result.RequeueAfter)
 	require.Len(t, tr.DeleteCalls, 1)
 
-	// Simulate completion.
+	// Simulate the tracked desires completing — the next reconcile registers the
+	// control-plane namespace read request and requeues.
 	tr.DeleteStatusOverrides[key] = &transport.DeleteStatus{AllSuccessful: true, TotalCount: 3, PendingCount: 0, ApplyDesiresCount: 0}
+	_, err = r.Reconcile(context.Background(), clusterReq(clusterID))
+	require.NoError(t, err)
 
-	// Second reconcile: cleanup succeeds, but finalizer removal fails.
+	// Simulate kube-applier-gcp confirming the namespace is gone.
+	confirmCPNamespaceAbsent(t, tr, cluster)
+
+	// Final reconcile: the gate passes, but finalizer removal fails.
 	_, err = r.Reconcile(context.Background(), clusterReq(clusterID))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "remove finalizer")
-	require.Len(t, tr.CleanupDeleteDesiresCalls, 1, "cleanup should have been called before finalizer removal failed")
+	require.Len(t, tr.CleanupDeleteDesiresCalls, 2, "cleanup should have been called before finalizer removal failed")
 	require.True(t, storeClient.updateCalled)
+
+	// ReleaseObserved already removed the read request, so the crash between
+	// release and finalizer removal self-heals: the next reconcile re-registers
+	// it (kube-applier-gcp re-reads the namespace) and requeues instead of
+	// removing the finalizer.
+	storeClient.updateCalled = false
+	result, err = r.Reconcile(context.Background(), clusterReq(clusterID))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.Len(t, tr.ObserveCalls, 2, "the gate must re-register the read request after the release")
+	require.False(t, storeClient.updateCalled, "the re-registered read request keeps the finalizer on")
+}
+
+// TestReconcile_Deletion_ControlPlaneNamespacePresentKeepsFinalizer is the
+// GCP-1648 regression: when every tracked desire has succeeded but the
+// control-plane namespace is not confirmed absent — present, not yet observed,
+// or read with an error — the finalizer stays on, the observed targets are not
+// released, and the condition message is generic (the namespace name appears
+// in logs only).
+func TestReconcile_Deletion_ControlPlaneNamespacePresentKeepsFinalizer(t *testing.T) {
+	clusterID := "cluster-abc"
+	mcName := "mc-cluster-1"
+	groupKey := mustClusterGroupKey("hyperfleet", clusterID)
+	cluster := buildReadyCluster(clusterID, "4.15.0")
+	cluster.Status.Conditions = append(cluster.Status.Conditions, metav1.Condition{
+		Type: "ResourcesApplied", Status: metav1.ConditionTrue, Reason: "Applied",
+	})
+	now := metav1.Now()
+	cluster.SetDeletionTimestamp(&now)
+
+	tr := mock.New()
+	tr.DeleteStatusOverrides[mcName+"/"+groupKey] = &transport.DeleteStatus{AllSuccessful: true, TotalCount: 5}
+	// The read request is registered but no absence has been confirmed.
+	observeCPNamespace(t, tr, cluster)
+	r, storeClient := buildReconciler(t, cluster, nil, tr, nil)
+
+	result, err := r.Reconcile(context.Background(), clusterReq(clusterID))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.False(t, storeClient.updateCalled, "finalizer must stay while the control-plane namespace is not confirmed absent")
+	require.Empty(t, tr.ReleaseObservedCalls, "observed targets must stay while the gate is pending")
+
+	cond := meta.FindStatusCondition(
+		storeClient.statusWriter.captured.(*privatev1.Cluster).Status.Conditions, "DeletionProgressing")
+	require.NotNil(t, cond)
+	require.Equal(t, "DeletionInProgress", cond.Reason)
+	require.Equal(t, "Waiting for control-plane namespace deletion", cond.Message)
+	require.NotContains(t, cond.Message, cpNamespaceRef(cluster).Name,
+		"the condition must not leak the control-plane namespace name")
+}
+
+// TestReconcile_Deletion_GateRegistersReadRequestWhenMissing verifies that a
+// placed cluster whose control-plane namespace was never registered gets its
+// read request registered by the gate, and that a later confirmed absence
+// completes the deletion. Nothing was ever applied to such a cluster, so the
+// delete-desire path is a no-op and only the gate holds the finalizer.
+func TestReconcile_Deletion_GateRegistersReadRequestWhenMissing(t *testing.T) {
+	clusterID := "cluster-abc"
+	mcName := "mc-cluster-1"
+	groupKey := mustClusterGroupKey("hyperfleet", clusterID)
+	cluster := buildReadyCluster(clusterID, "4.15.0")
+	now := metav1.Now()
+	cluster.SetDeletionTimestamp(&now)
+
+	tr := mock.New()
+	r, storeClient := buildReconciler(t, cluster, nil, tr, nil)
+
+	// The gate registers the missing read request and requeues.
+	result, err := r.Reconcile(context.Background(), clusterReq(clusterID))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.Len(t, tr.ObserveCalls, 1)
+	require.Equal(t, mcName, tr.ObserveCalls[0].TargetCluster)
+	require.Equal(t, groupKey, tr.ObserveCalls[0].GroupKey)
+	require.Equal(t, []transport.ResourceRef{cpNamespaceRef(cluster)}, tr.ObserveCalls[0].Refs)
+	require.False(t, storeClient.updateCalled, "finalizer must stay while the absence is unconfirmed")
+	require.Empty(t, tr.DeleteCalls, "nothing was applied, so there is nothing to delete")
+
+	// Simulate kube-applier-gcp confirming the namespace is gone.
+	confirmCPNamespaceAbsent(t, tr, cluster)
+
+	result, err = r.Reconcile(context.Background(), clusterReq(clusterID))
+	require.NoError(t, err)
+	require.Zero(t, result.RequeueAfter)
+	require.True(t, storeClient.updateCalled)
+	updated := storeClient.updated.(*privatev1.Cluster)
+	require.NotContains(t, updated.Finalizers, constants.FinalizerCluster)
+}
+
+// TestReconcile_Deletion_WithoutResourcesAppliedCondition verifies the crash
+// window between a successful Apply and the ResourcesApplied condition write:
+// deletion still drains the MC resources and runs the absence gate, instead of
+// silently removing the finalizer.
+func TestReconcile_Deletion_WithoutResourcesAppliedCondition(t *testing.T) {
+	clusterID := "cluster-abc"
+	mcName := "mc-cluster-1"
+	groupKey := mustClusterGroupKey("hyperfleet", clusterID)
+	cluster := buildReadyCluster(clusterID, "4.15.0")
+	// No ResourcesApplied condition.
+	now := metav1.Now()
+	cluster.SetDeletionTimestamp(&now)
+
+	tr := mock.New()
+	r, storeClient := buildReconciler(t, cluster, nil, tr, nil)
+
+	key := mcName + "/" + groupKey
+	tr.DeleteStatusOverrides[key] = &transport.DeleteStatus{ApplyDesiresCount: 5}
+
+	result, err := r.Reconcile(context.Background(), clusterReq(clusterID))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.Len(t, tr.DeleteCalls, 1, "deletion must start without the ResourcesApplied condition")
+	require.False(t, storeClient.updateCalled)
+
+	// All tracked desires succeed — the gate runs without the condition too.
+	tr.DeleteStatusOverrides[key] = &transport.DeleteStatus{AllSuccessful: true, TotalCount: 5, PendingCount: 0, ApplyDesiresCount: 0}
+	result, err = r.Reconcile(context.Background(), clusterReq(clusterID))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.Len(t, tr.ObserveCalls, 1, "the gate must register the read request without the ResourcesApplied condition")
+	require.False(t, storeClient.updateCalled, "the requeue after the registration keeps the finalizer on")
+}
+
+// TestReconcile_Deletion_RetriesDeleteAfterPartialChunkFailure verifies that
+// ApplyDesires left over by a partially failed Delete() transaction are
+// re-converted on the next reconcile instead of stranding the deletion.
+func TestReconcile_Deletion_RetriesDeleteAfterPartialChunkFailure(t *testing.T) {
+	clusterID := "cluster-abc"
+	cluster := buildReadyCluster(clusterID, "4.15.0")
+	cluster.Status.Conditions = append(cluster.Status.Conditions, metav1.Condition{
+		Type: "ResourcesApplied", Status: metav1.ConditionTrue, Reason: "Applied",
+	})
+	now := metav1.Now()
+	cluster.SetDeletionTimestamp(&now)
+
+	tr := mock.New()
+	groupKey := mustClusterGroupKey("hyperfleet", clusterID)
+	// Some desires were converted before the chunk failed: both DeleteDesires
+	// and ApplyDesires remain.
+	tr.DeleteStatusOverrides["mc-cluster-1/"+groupKey] = &transport.DeleteStatus{
+		AllSuccessful:     false,
+		TotalCount:        3,
+		PendingCount:      3,
+		ApplyDesiresCount: 2,
+	}
+	r, _ := buildReconciler(t, cluster, nil, tr, nil)
+
+	result, err := r.Reconcile(context.Background(), clusterReq(clusterID))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.Len(t, tr.DeleteCalls, 1, "Delete must be re-called while ApplyDesires remain")
+	require.Empty(t, tr.ObserveCalls, "the gate must wait for the retry to drain")
+}
+
+// TestReconcile_Deletion_GateTransportError verifies that transport failures
+// in the absence gate — reading the status, registering the read request —
+// propagate and keep the finalizer on.
+func TestReconcile_Deletion_GateTransportError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failing func(*errTransport)
+		wantErr string
+	}{
+		{
+			name:    "GetStatusError",
+			failing: func(e *errTransport) { e.getStatusErr = fmt.Errorf("firestore unavailable") },
+			wantErr: "get status",
+		},
+		{
+			name:    "ObserveError",
+			failing: func(e *errTransport) { e.observeErr = fmt.Errorf("firestore unavailable") },
+			wantErr: "observe control-plane namespace",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := buildReadyCluster("cluster-abc", "4.15.0")
+			now := metav1.Now()
+			cluster.SetDeletionTimestamp(&now)
+
+			e := &errTransport{deleteStatus: &transport.DeleteStatus{AllSuccessful: true, TotalCount: 5}}
+			tc.failing(e)
+			r, storeClient := buildReconciler(t, cluster, nil, e, nil)
+
+			_, err := r.Reconcile(context.Background(), clusterReq(cluster.Name))
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+			require.False(t, storeClient.updateCalled, "finalizer should not be removed on error")
+		})
+	}
+}
+
+// TestReconcile_Deletion_GateUsesSafeNameFallback verifies the gate derives
+// the same control-plane namespace name the apply path used when Spec.SafeName
+// is unset (the UID-derived default).
+func TestReconcile_Deletion_GateUsesSafeNameFallback(t *testing.T) {
+	clusterID := "cluster-abc"
+	cluster := buildReadyCluster(clusterID, "4.15.0")
+	cluster.Spec.SafeName = ""
+	now := metav1.Now()
+	cluster.SetDeletionTimestamp(&now)
+
+	tr := mock.New()
+	groupKey := mustClusterGroupKey("hyperfleet", clusterID)
+	tr.DeleteStatusOverrides["mc-cluster-1/"+groupKey] = &transport.DeleteStatus{AllSuccessful: true, TotalCount: 5}
+	r, _ := buildReconciler(t, cluster, nil, tr, nil)
+
+	result, err := r.Reconcile(context.Background(), clusterReq(clusterID))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.Len(t, tr.ObserveCalls, 1)
+	require.Equal(t, []transport.ResourceRef{cpNamespaceRef(cluster)}, tr.ObserveCalls[0].Refs)
 }
 
 func TestReconcile_PendingUpgradeContinuesObservedRelease(t *testing.T) {

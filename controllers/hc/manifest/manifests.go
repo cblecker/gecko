@@ -48,6 +48,15 @@ type Input struct {
 	SpannerEtcd                  bool              // opt the HostedCluster in to socketcd's Spanner-backed Unmanaged etcd; immutable once created
 }
 
+// ControlPlaneNamespaceName returns the name of the HyperShift control-plane
+// namespace for a cluster: "clusters-<clusterID>-<clusterName>". HyperShift
+// creates and owns the namespace; Gecko only references it when waiting for
+// its deletion, so the name must stay identical to the one the apply path
+// embeds in manifests.
+func ControlPlaneNamespaceName(clusterID, clusterName string) string {
+	return fmt.Sprintf("clusters-%s-%s", clusterID, clusterName)
+}
+
 // Build constructs raw JSON bytes for each manifest resource from the given input.
 // Returns an error if required fields are missing.
 func Build(input Input) ([][]byte, error) {
@@ -77,7 +86,7 @@ func Build(input Input) ([][]byte, error) {
 	}
 
 	clusterNS := fmt.Sprintf("clusters-%s", input.ClusterID)
-	hcNS := fmt.Sprintf("clusters-%s-%s", input.ClusterID, input.ClusterName)
+	hcNS := ControlPlaneNamespaceName(input.ClusterID, input.ClusterName)
 
 	manifests, err := buildManifests(input, clusterNS, hcNS)
 	if err != nil {

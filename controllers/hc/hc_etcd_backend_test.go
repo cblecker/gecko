@@ -257,8 +257,10 @@ func TestReconcile_EtcdBackend_UnknownRecordedValueIsRejected(t *testing.T) {
 
 func TestReconcile_EtcdBackend_DeletingClusterIsNotRecorded(t *testing.T) {
 	cluster := deletingCluster("cluster-backend", false)
+	tr := mock.New()
+	observeCPNamespaceAbsent(t, tr, cluster)
 	store := &mockStoreClient{cluster: cluster, statusWriter: &mockStatusWriter{}}
-	r := hc.New(mock.New(), testLogger(t), store, nil, "", "", hc.WithSpannerEtcd(true))
+	r := hc.New(tr, testLogger(t), store, nil, "", "", hc.WithSpannerEtcd(true))
 
 	_, err := r.Reconcile(context.Background(), clusterReq(cluster.Name))
 	require.NoError(t, err)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/openshift-online/gecko/controllers/client/transport"
@@ -229,10 +230,7 @@ type ingressState struct {
 // reference it once cert-manager has produced the serving secret.
 func (r *Reconciler) manifestInput(cluster *privatev1.Cluster) (manifest.Input, ingressState) {
 	vr := cluster.Status.VersionResolution
-	safeName := cluster.Spec.SafeName
-	if safeName == "" {
-		safeName = privatev1.DefaultSafeName(cluster.Name, cluster.UID)
-	}
+	safeName := hostedClusterName(cluster)
 
 	// Extract platform fields.
 	var gcpProjectID, gcpRegion, gcpNetwork, gcpSubnet, gcpEndpointAccess string
@@ -351,12 +349,27 @@ func (r *Reconciler) prerequisitesReady(ctx context.Context, cluster *privatev1.
 	return true, nil
 }
 
+// controlPlaneNamespaceRef identifies the HyperShift control-plane namespace
+// of a cluster. HyperShift creates and owns the namespace on the management
+// cluster — Gecko never applies or deletes it — so the deletion path only
+// observes it, waiting for HyperShift's own teardown to remove it.
+func controlPlaneNamespaceRef(cluster *privatev1.Cluster) transport.ResourceRef {
+	return transport.ResourceRef{
+		Version:  "v1",
+		Resource: "namespaces",
+		Name:     manifest.ControlPlaneNamespaceName(string(cluster.UID), hostedClusterName(cluster)),
+	}
+}
+
 // handleDeletion cleans up management-cluster resources and removes the finalizer.
 // Deletion flow:
-// 1. Call transport.Delete to enqueue DeleteDesires (async)
-// 2. Requeue, wait for kube-applier-gcp to process (poll GetDeleteStatus)
-// 3. Once all DeleteDesires report Successful=True, cleanup DeleteDesires
-// 4. Remove finalizer
+//  1. Call transport.Delete to enqueue DeleteDesires (async)
+//  2. Requeue, wait for kube-applier-gcp to process (poll GetDeleteStatus)
+//  3. Once all DeleteDesires report Successful=True, cleanup DeleteDesires
+//  4. Wait for the NodePools to be deleted
+//  5. Wait for a confirmed absence of the HyperShift control-plane namespace,
+//     whose deletion HyperShift owns
+//  6. Release observed targets and remove the finalizer
 func (r *Reconciler) handleDeletion(ctx context.Context, cluster *privatev1.Cluster, log logger.Logger) (reconcile.Result, error) {
 	if !controllerutil.ContainsFinalizer(cluster, constants.FinalizerCluster) {
 		return reconcile.Result{}, nil
@@ -401,9 +414,11 @@ func (r *Reconciler) handleDeletion(ctx context.Context, cluster *privatev1.Clus
 		return msg
 	}
 
-	// Only call transport.Delete if resources were applied to an MC.
-	if meta.FindStatusCondition(cluster.Status.Conditions, "ResourcesApplied") != nil &&
-		cluster.Status.PlacementResult != nil && cluster.Status.PlacementResult.ManagementClusterName != "" {
+	// Clean up MC resources whenever the cluster was placed. The
+	// ResourcesApplied condition is deliberately not required: a crash between
+	// a successful Apply and the condition write would otherwise leave the MC
+	// resources live while the finalizer is removed.
+	if cluster.Status.PlacementResult != nil && cluster.Status.PlacementResult.ManagementClusterName != "" {
 		mcName := cluster.Status.PlacementResult.ManagementClusterName
 
 		groupKey, err := transport.ClusterGroupKey(cluster.Namespace, cluster.Name)
@@ -417,22 +432,20 @@ func (r *Reconciler) handleDeletion(ctx context.Context, cluster *privatev1.Clus
 			return reconcile.Result{}, fmt.Errorf("%s: get delete status: %w", adapterName, err)
 		}
 
-		if deleteStatus.TotalCount == 0 {
-			// No DeleteDesires exist.
-			if deleteStatus.ApplyDesiresCount > 0 {
-				// ApplyDesires still present → deletion never started, call Delete().
-				log.Infof(ctx, "%s: deleting resources for cluster %s from %s", adapterName, cluster.Name, mcName)
-				if err := r.transport.Delete(ctx, mcName, groupKey); err != nil {
-					return reconcile.Result{}, fmt.Errorf("%s: delete resources: %w", adapterName, err)
-				}
-				if err := r.setDeletionProgressing(ctx, cluster, "DeletingResources",
-					nodePoolWait(transport.DeleteInitiatedMessage(deleteStatus.ApplyDesiresCount))); err != nil {
-					return reconcile.Result{}, err
-				}
-				log.Infof(ctx, "%s: delete initiated for cluster %s, requeueing to poll status", adapterName, cluster.Name)
-				return reconcile.Result{RequeueAfter: requeuePending}, nil
+		if deleteStatus.ApplyDesiresCount > 0 {
+			// ApplyDesires are still present: either deletion never started, or a
+			// previous Delete() chunk failed partway. Both drain the same way —
+			// Delete() converts whatever ApplyDesires remain.
+			log.Infof(ctx, "%s: deleting resources for cluster %s from %s", adapterName, cluster.Name, mcName)
+			if err := r.transport.Delete(ctx, mcName, groupKey); err != nil {
+				return reconcile.Result{}, fmt.Errorf("%s: delete resources: %w", adapterName, err)
 			}
-			// TotalCount=0 and ApplyDesiresCount=0 → deletion already complete (no-op), proceed to finalizer.
+			if err := r.setDeletionProgressing(ctx, cluster, "DeletingResources",
+				nodePoolWait(transport.DeleteInitiatedMessage(deleteStatus.ApplyDesiresCount))); err != nil {
+				return reconcile.Result{}, err
+			}
+			log.Infof(ctx, "%s: delete initiated for cluster %s, requeueing to poll status", adapterName, cluster.Name)
+			return reconcile.Result{RequeueAfter: requeuePending}, nil
 		}
 
 		if !deleteStatus.AllSuccessful {
@@ -450,11 +463,15 @@ func (r *Reconciler) handleDeletion(ctx context.Context, cluster *privatev1.Clus
 			return reconcile.Result{RequeueAfter: requeuePending}, nil
 		}
 
-		// All DeleteDesires successful — cleanup before removing finalizer.
-		log.Infof(ctx, "%s: deletion complete for cluster %s, cleaning up %d DeleteDesires",
-			adapterName, cluster.Name, deleteStatus.TotalCount)
-		if err := r.transport.CleanupDeleteDesires(ctx, mcName, groupKey); err != nil {
-			return reconcile.Result{}, fmt.Errorf("%s: cleanup delete desires: %w", adapterName, err)
+		// All DeleteDesires successful — cleanup before removing finalizer. The
+		// desires only exist until this first cleanup, so the requeues of the
+		// later waits skip straight past this.
+		if deleteStatus.TotalCount > 0 {
+			log.Infof(ctx, "%s: deletion complete for cluster %s, cleaning up %d DeleteDesires",
+				adapterName, cluster.Name, deleteStatus.TotalCount)
+			if err := r.transport.CleanupDeleteDesires(ctx, mcName, groupKey); err != nil {
+				return reconcile.Result{}, fmt.Errorf("%s: cleanup delete desires: %w", adapterName, err)
+			}
 		}
 	}
 
@@ -467,15 +484,26 @@ func (r *Reconciler) handleDeletion(ctx context.Context, cluster *privatev1.Clus
 		return reconcile.Result{RequeueAfter: requeuePending}, nil
 	}
 
-	// Observed read targets are registered before anything is applied, so they can
-	// exist without the ResourcesApplied condition that gates the Delete above.
-	// Release them here, and keep the finalizer if that fails, so they cannot
-	// outlive the cluster and be picked up by a new cluster with the same name.
 	if placement := cluster.Status.PlacementResult; placement != nil && placement.ManagementClusterName != "" {
 		groupKey, err := transport.ClusterGroupKey(cluster.Namespace, cluster.Name)
 		if err != nil {
 			return reconcile.Result{}, fmt.Errorf("%s: build group key: %w", adapterName, err)
 		}
+
+		// Absence gate for the HyperShift control-plane namespace, which Gecko
+		// never deletes. The caller must requeue until the gate passes.
+		gone, err := r.waitControlPlaneNamespaceGone(ctx, cluster, placement.ManagementClusterName, groupKey, log)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		if !gone {
+			return reconcile.Result{RequeueAfter: requeuePending}, nil
+		}
+
+		// Observed read targets are registered before anything is applied, so
+		// they can exist without the ResourcesApplied condition. Release them
+		// here, and keep the finalizer if that fails, so they cannot outlive
+		// the cluster and be picked up by a new cluster with the same name.
 		if err := r.transport.ReleaseObserved(ctx, placement.ManagementClusterName, groupKey); err != nil {
 			return reconcile.Result{}, fmt.Errorf("%s: release observed resources: %w", adapterName, err)
 		}
@@ -488,6 +516,46 @@ func (r *Reconciler) handleDeletion(ctx context.Context, cluster *privatev1.Clus
 
 	log.Infof(ctx, "%s: finalizer removed for cluster %s", adapterName, cluster.Name)
 	return reconcile.Result{}, nil
+}
+
+// waitControlPlaneNamespaceGone blocks the finalizer removal until a fresh,
+// successful read confirms the HyperShift control-plane namespace is gone. It
+// reports whether the deletion may proceed; while the namespace is unobserved,
+// still present, or read with an error it records DeletionProgressing and the
+// caller must requeue.
+//
+// Gecko never deletes the namespace: HyperShift creates and owns it, and the
+// HostedCluster finalizer chain that ends with its deletion is HyperShift's to
+// finish. Gecko only registers it as a read target and waits for the confirmed
+// absence, so a wedged HyperShift teardown parks here with a generic condition
+// message instead of silently completing. The read request is only registered
+// when missing: Observe rewrites the ReadDesire, and a rewrite resets its
+// UpdateTime, which would keep invalidating the observation this gate waits
+// for.
+func (r *Reconciler) waitControlPlaneNamespaceGone(ctx context.Context, cluster *privatev1.Cluster,
+	mcName, groupKey string, log logger.Logger) (bool, error) {
+	cpNamespace := controlPlaneNamespaceRef(cluster)
+	cpKey := cpNamespace.Key()
+	mwStatus, err := r.transport.GetStatus(ctx, mcName, groupKey)
+	if err != nil {
+		return false, fmt.Errorf("%s: get status: %w", adapterName, err)
+	}
+	if _, registered := mwStatus.ResourceStatuses[cpKey]; !registered {
+		if err := r.transport.Observe(ctx, mcName, groupKey, []transport.ResourceRef{cpNamespace}); err != nil {
+			return false, fmt.Errorf("%s: observe control-plane namespace: %w", adapterName, err)
+		}
+	}
+	if slices.Contains(mwStatus.ObservedAbsent, cpKey) {
+		return true, nil
+	}
+	// The condition message stays generic; the logs name the namespace.
+	if err := r.setDeletionProgressing(ctx, cluster, "DeletionInProgress",
+		"Waiting for control-plane namespace deletion"); err != nil {
+		return false, err
+	}
+	log.Infof(ctx, "%s: control-plane namespace %s of cluster %s not confirmed absent, requeueing",
+		adapterName, cpNamespace.Name, cluster.Name)
+	return false, nil
 }
 
 // setDeletionProgressing records the DeletionProgressing condition on a
@@ -611,10 +679,7 @@ func (r *Reconciler) applyStatusConditions(cluster *privatev1.Cluster, mwStatus 
 
 	// Derive HostedClusterAvailable and HostedClusterResult fields from HC resource status.
 	clusterNS := fmt.Sprintf("clusters-%s", cluster.UID)
-	safeName := cluster.Spec.SafeName
-	if safeName == "" {
-		safeName = privatev1.DefaultSafeName(cluster.Name, cluster.UID)
-	}
+	safeName := hostedClusterName(cluster)
 	hcKey := transport.ResourceKey(constants.HyperShiftGroup, constants.HyperShiftVersion, "hostedclusters",
 		clusterNS, safeName)
 	hcFeedback := mwStatus.ResourceStatuses[hcKey]

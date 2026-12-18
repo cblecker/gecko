@@ -366,22 +366,20 @@ func (r *Reconciler) handleDeletion(ctx context.Context, np *privatev1.NodePool,
 			return reconcile.Result{}, fmt.Errorf("nodepool reconciler: get delete status: %w", err)
 		}
 
-		if deleteStatus.TotalCount == 0 {
-			// No DeleteDesires exist.
-			if deleteStatus.ApplyDesiresCount > 0 {
-				// ApplyDesires still present → deletion never started, call Delete().
-				log.Infof(ctx, "nodepool reconciler: deleting resources for nodepool %s from %s", np.Name, mcName)
-				if err := r.transport.Delete(ctx, mcName, groupKey); err != nil {
-					return reconcile.Result{}, fmt.Errorf("nodepool reconciler: delete resources: %w", err)
-				}
-				if err := r.setDeletionProgressing(ctx, np, "DeletingResources",
-					transport.DeleteInitiatedMessage(deleteStatus.ApplyDesiresCount)); err != nil {
-					return reconcile.Result{}, err
-				}
-				log.Infof(ctx, "nodepool reconciler: delete initiated for nodepool %s, requeueing to poll status", np.Name)
-				return reconcile.Result{RequeueAfter: requeuePending}, nil
+		if deleteStatus.ApplyDesiresCount > 0 {
+			// ApplyDesires are still present: either deletion never started, or a
+			// previous Delete() chunk failed partway. Both drain the same way —
+			// Delete() converts whatever ApplyDesires remain.
+			log.Infof(ctx, "nodepool reconciler: deleting resources for nodepool %s from %s", np.Name, mcName)
+			if err := r.transport.Delete(ctx, mcName, groupKey); err != nil {
+				return reconcile.Result{}, fmt.Errorf("nodepool reconciler: delete resources: %w", err)
 			}
-			// TotalCount=0 and ApplyDesiresCount=0 → deletion already complete (no-op), proceed to finalizer.
+			if err := r.setDeletionProgressing(ctx, np, "DeletingResources",
+				transport.DeleteInitiatedMessage(deleteStatus.ApplyDesiresCount)); err != nil {
+				return reconcile.Result{}, err
+			}
+			log.Infof(ctx, "nodepool reconciler: delete initiated for nodepool %s, requeueing to poll status", np.Name)
+			return reconcile.Result{RequeueAfter: requeuePending}, nil
 		}
 
 		if !deleteStatus.AllSuccessful {

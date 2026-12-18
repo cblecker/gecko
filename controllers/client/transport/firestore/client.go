@@ -17,6 +17,7 @@ import (
 	"github.com/openshift-online/gecko/controllers/util/logger"
 	"github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 )
@@ -318,6 +319,7 @@ func (c *Client) GetStatus(ctx context.Context, targetCluster, groupKey string) 
 	for _, snap := range statusReadSnaps {
 		statusReadByID[snap.Ref.ID] = snap
 	}
+	var observedAbsent []string
 	readDesires := make([]kubeapplier.ReadDesire, 0, len(specsReadSnaps))
 	for _, specsSnap := range specsReadSnaps {
 		var specsRD kubeapplier.ReadDesire
@@ -351,6 +353,15 @@ func (c *Client) GetStatus(ctx context.Context, targetCluster, groupKey string) 
 			}
 			rd.Status.KubeContent = &k8sruntime.RawExtension{Raw: raw}
 		}
+		// Confirmed absence: a status that observes the current spec revision and
+		// reports a successful read of no live object. kube-applier-gcp stamps the
+		// spec document's UpdateTime on every read pass, so an older success never
+		// matches after the desire is re-registered.
+		if rd.Status.ObservedDesireUpdateTime.Equal(specsSnap.UpdateTime) &&
+			!mirrorsLiveObject(rd.Status) &&
+			meta.IsStatusConditionTrue(rd.Status.Conditions, kubeapplier.ConditionTypeSuccessful) {
+			observedAbsent = append(observedAbsent, resourceKey(rd.Spec.TargetItem))
+		}
 		readDesires = append(readDesires, rd)
 	}
 
@@ -362,6 +373,7 @@ func (c *Client) GetStatus(ctx context.Context, targetCluster, groupKey string) 
 	return &transport.Status{
 		Conditions:       aggregateConditions(applyDesires),
 		ResourceStatuses: resourceStatuses,
+		ObservedAbsent:   observedAbsent,
 		Stale:            stale,
 	}, nil
 }

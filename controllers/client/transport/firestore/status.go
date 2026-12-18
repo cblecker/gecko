@@ -79,6 +79,13 @@ func aggregateConditions(desires []kubeapplier.ApplyDesire) []metav1.Condition {
 	}}
 }
 
+// mirrorsLiveObject reports whether a ReadDesire status carries the live
+// object it read. An empty KubeContent means the read found no object, which
+// is a confirmed absence when the read succeeded.
+func mirrorsLiveObject(status kubeapplier.ReadDesireStatus) bool {
+	return status.KubeContent != nil && len(status.KubeContent.Raw) > 0
+}
+
 // extractResourceStatuses parses ReadDesire status documents and returns
 // per-resource status fields keyed by resource identity string.
 // For HostedCluster resources it extracts: availableCondition, controlPlaneEndpoint,
@@ -95,7 +102,7 @@ func extractResourceStatuses(reads []kubeapplier.ReadDesire) (map[string]map[str
 		key := resourceKey(rd.Spec.TargetItem)
 		fields := map[string]string{}
 
-		if rd.Status.KubeContent == nil || len(rd.Status.KubeContent.Raw) == 0 {
+		if !mirrorsLiveObject(rd.Status) {
 			result[key] = fields
 			continue
 		}

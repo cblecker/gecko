@@ -54,7 +54,7 @@ type Client struct {
 	// ApplyCalls records all Apply invocations for test assertions.
 	ApplyCalls []ApplyCall
 
-	// ObserveCalls records all Observe invocations for test assertions.
+	// ObserveCalls records all Observe invocations.
 	ObserveCalls []ObserveCall
 
 	// ObserveErr, if non-nil, is returned by Observe.
@@ -77,6 +77,12 @@ type Client struct {
 
 	// CleanupDeleteDesiresErr, if non-nil, is returned by CleanupDeleteDesires.
 	CleanupDeleteDesiresErr error
+
+	// observed tracks the refs registered by Observe per "targetCluster/groupKey",
+	// mirroring the ReadDesire spec documents the Firestore implementation
+	// writes: resource key → confirmed absent (false until ConfirmAbsent marks
+	// the target as read with no live object).
+	observed map[string]map[string]bool
 }
 
 // Ensure Client implements transport.Client.
@@ -112,7 +118,9 @@ func (c *Client) Apply(ctx context.Context, targetCluster, groupKey string, mani
 	return &transport.Status{}, nil
 }
 
-// Observe records the call and returns any configured error.
+// Observe records the call and registers the refs, mirroring the ReadDesire
+// spec documents the Firestore implementation writes: GetStatus reports the
+// refs until ReleaseObserved removes them.
 func (c *Client) Observe(ctx context.Context, targetCluster, groupKey string, refs []transport.ResourceRef) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -122,10 +130,48 @@ func (c *Client) Observe(ctx context.Context, targetCluster, groupKey string, re
 		GroupKey:      groupKey,
 		Refs:          refs,
 	})
-	return c.ObserveErr
+	if c.ObserveErr != nil {
+		return c.ObserveErr
+	}
+	if c.observed == nil {
+		c.observed = make(map[string]map[string]bool)
+	}
+	key := storeKey(targetCluster, groupKey)
+	if c.observed[key] == nil {
+		c.observed[key] = make(map[string]bool)
+	}
+	for _, ref := range refs {
+		if _, ok := c.observed[key][ref.Key()]; !ok {
+			c.observed[key][ref.Key()] = false
+		}
+	}
+	return nil
 }
 
-// ReleaseObserved records the call and returns any configured error.
+// ConfirmAbsent marks refs as confirmed absent: GetStatus reports them in
+// ObservedAbsent, as kube-applier-gcp does after a successful read of the
+// current desire revision found no live object. The refs must already be
+// registered by Observe.
+func (c *Client) ConfirmAbsent(targetCluster, groupKey string, refs []transport.ResourceRef) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.observed == nil {
+		c.observed = make(map[string]map[string]bool)
+	}
+	key := storeKey(targetCluster, groupKey)
+	if c.observed[key] == nil {
+		c.observed[key] = make(map[string]bool)
+	}
+	for _, ref := range refs {
+		c.observed[key][ref.Key()] = true
+	}
+}
+
+// ReleaseObserved records the call, removes the registered refs and their
+// absence confirmations (like the Firestore implementation, so a later Observe
+// starts over), and returns any configured error. A configured error leaves
+// the registrations in place, so the release is retried.
 func (c *Client) ReleaseObserved(ctx context.Context, targetCluster, groupKey string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -134,10 +180,17 @@ func (c *Client) ReleaseObserved(ctx context.Context, targetCluster, groupKey st
 		TargetCluster: targetCluster,
 		GroupKey:      groupKey,
 	})
-	return c.ReleaseObservedErr
+	if c.ReleaseObservedErr != nil {
+		return c.ReleaseObservedErr
+	}
+	delete(c.observed, storeKey(targetCluster, groupKey))
+	return nil
 }
 
-// GetStatus returns any configured status override, or an empty status.
+// GetStatus returns any configured status override, or a status derived from
+// the refs registered by Observe: every registered ref has a key in
+// ResourceStatuses, and the refs marked by ConfirmAbsent are reported in
+// ObservedAbsent.
 func (c *Client) GetStatus(ctx context.Context, targetCluster, groupKey string) (*transport.Status, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -146,7 +199,14 @@ func (c *Client) GetStatus(ctx context.Context, targetCluster, groupKey string) 
 	if override, ok := c.StatusOverrides[key]; ok {
 		return override, nil
 	}
-	return &transport.Status{}, nil
+	status := &transport.Status{ResourceStatuses: map[string]map[string]string{}}
+	for resourceKey, absent := range c.observed[key] {
+		status.ResourceStatuses[resourceKey] = map[string]string{}
+		if absent {
+			status.ObservedAbsent = append(status.ObservedAbsent, resourceKey)
+		}
+	}
+	return status, nil
 }
 
 // Delete records the call. Always succeeds.
@@ -202,4 +262,5 @@ func (c *Client) Reset() {
 	c.CleanupDeleteDesiresCalls = nil
 	c.DeleteErr = nil
 	c.CleanupDeleteDesiresErr = nil
+	c.observed = nil
 }
