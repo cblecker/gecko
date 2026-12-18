@@ -1281,6 +1281,36 @@ func TestReconcile_Deletion_Pending(t *testing.T) {
 	require.False(t, storeClient.updateCalled)
 }
 
+// TestReconcile_Deletion_RetriesDeleteAfterPartialChunkFailure verifies that
+// ApplyDesires left over by a partially failed Delete() transaction are
+// re-converted on the next reconcile instead of stranding the deletion.
+func TestReconcile_Deletion_RetriesDeleteAfterPartialChunkFailure(t *testing.T) {
+	np := testNodePool("4.16.0")
+	np.Status.Conditions = append(np.Status.Conditions, metav1.Condition{
+		Type: "NodePoolResourcesApplied", Status: metav1.ConditionTrue, Reason: "Applied",
+	})
+	now := metav1.Now()
+	np.SetDeletionTimestamp(&now)
+	cluster := testCluster(true, true)
+
+	tr := mock.New()
+	groupKey := mustNodePoolGroupKey("cluster-test", "cluster-test", "np-test")
+	// Some desires were converted before the chunk failed: both DeleteDesires
+	// and ApplyDesires remain.
+	tr.DeleteStatusOverrides["mc-us-c1/"+groupKey] = &transport.DeleteStatus{
+		AllSuccessful:     false,
+		TotalCount:        1,
+		PendingCount:      1,
+		ApplyDesiresCount: 2,
+	}
+	r, _ := buildReconciler(t, np, cluster, tr, nil, nil, nil)
+
+	result, err := r.Reconcile(context.Background(), npReq("cluster-test", "np-test"))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.Len(t, tr.DeleteCalls, 1, "Delete must be re-called while ApplyDesires remain")
+}
+
 // TestReconcile_Deletion_RecordsProgressOnDeleteInitiation verifies that the
 // reconcile which initiates transport deletion records a DeletionProgressing
 // condition with the DeletingResources reason.

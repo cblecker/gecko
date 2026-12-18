@@ -290,6 +290,9 @@ func TestReconcile_Deletion_ReleasesObservedTargetsWhenNothingWasApplied(t *test
 	cluster := deletingCluster("cluster-spanner", false)
 	groupKey := mustClusterGroupKey("hyperfleet", cluster.Name)
 	tr := mock.New()
+	// The control-plane namespace absence is already confirmed, so the reconcile
+	// passes the gate in one go.
+	observeCPNamespaceAbsent(t, tr, cluster)
 	r, store := buildReconciler(t, cluster, nil, tr, nil)
 
 	result, err := r.Reconcile(context.Background(), clusterReq(cluster.Name))
@@ -322,11 +325,20 @@ func TestReconcile_Deletion_ReleasesObservedTargetsOnlyAfterResourcesAreGone(t *
 	require.Equal(t, 15*time.Second, result.RequeueAfter)
 	require.Empty(t, tr.ReleaseObservedCalls)
 
+	// Tracked desires succeed — the gate registers the control-plane namespace
+	// read request and requeues before the observed targets are released.
 	tr.DeleteStatusOverrides[key] = &transport.DeleteStatus{AllSuccessful: true, TotalCount: 2}
 	result, err = r.Reconcile(context.Background(), clusterReq(cluster.Name))
 	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.Empty(t, tr.ReleaseObservedCalls, "targets stay while the control-plane namespace is not confirmed absent")
+
+	// The absence is confirmed — the release can proceed and the finalizer comes off.
+	confirmCPNamespaceAbsent(t, tr, cluster)
+	result, err = r.Reconcile(context.Background(), clusterReq(cluster.Name))
+	require.NoError(t, err)
 	require.Zero(t, result.RequeueAfter)
-	require.Len(t, tr.CleanupDeleteDesiresCalls, 1)
+	require.Len(t, tr.CleanupDeleteDesiresCalls, 2, "cleanup runs on every reconcile past the delete wait")
 	require.Len(t, tr.ReleaseObservedCalls, 1)
 	require.True(t, store.updateCalled, "expected Update to remove finalizer")
 }
@@ -334,6 +346,7 @@ func TestReconcile_Deletion_ReleasesObservedTargetsOnlyAfterResourcesAreGone(t *
 func TestReconcile_Deletion_KeepsFinalizerWhenReleasingObservedTargetsFails(t *testing.T) {
 	cluster := deletingCluster("cluster-spanner", false)
 	tr := mock.New()
+	observeCPNamespaceAbsent(t, tr, cluster)
 	tr.ReleaseObservedErr = fmt.Errorf("firestore unavailable")
 	r, store := buildReconciler(t, cluster, nil, tr, nil)
 

@@ -33,7 +33,16 @@ type Status struct {
 	Conditions []metav1.Condition
 	// ResourceStatuses contains statusFeedback values keyed by resource identity then by field name.
 	// Key format: "{group}/{version}/{resource}/{namespace}/{name}"
+	// Every ReadDesire registered for the groupKey has a key here, even before
+	// any status was reported for it (the inner map is then empty): key presence
+	// is how a caller tells a registered read target from an unknown resource.
 	ResourceStatuses map[string]map[string]string
+	// ObservedAbsent lists read targets whose latest read found no live object,
+	// keyed like ResourceStatuses. A status only counts as the latest read when
+	// it reflects the current ReadDesire spec revision and reports a successful
+	// read; a target that was never registered, has no status yet, was read
+	// with an error, or still exists is not included.
+	ObservedAbsent []string
 	// Stale is true when an expected status document is missing or does not yet
 	// reflect the most recently written spec. Callers should requeue sooner and
 	// avoid trusting condition values until Stale becomes false. Read-only
@@ -51,7 +60,8 @@ type DeleteStatus struct {
 	// TotalCount is the total number of DeleteDesires found.
 	TotalCount int
 	// ApplyDesiresCount is the number of ApplyDesires still present.
-	// When > 0 and TotalCount == 0, Delete() must be called to enqueue deletion.
+	// When > 0, Delete() must be called (or re-called) to enqueue deletion;
+	// Delete only converts resources that still have ApplyDesires.
 	ApplyDesiresCount int
 	// FailedCount is the number of DeleteDesires whose status reports an
 	// explicit deletion failure (kube API error, pre-check failure, or a

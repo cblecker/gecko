@@ -297,10 +297,103 @@ func TestIntegration_HC_DeletionWaitsForNodePools(t *testing.T) {
 	require.NoError(t, err)
 
 	storeClient.nodePools = nil
+	// The tracked desire has succeeded — the absence gate registers the
+	// control-plane namespace read request and requeues.
+	result, err = r.Reconcile(ctx, clusterReq(cluster.Name))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter,
+		"the control-plane namespace gate requeues before the finalizer can come off")
+	require.False(t, storeClient.updateCalled,
+		"Cluster finalizer must remain while the control-plane namespace is unobserved")
+
+	cpNamespaceName := cpNamespaceRef(cluster).Name
+	cpNamespaceDocID := desireid.NewDocumentID(groupKey, "", "v1", "namespaces", "", cpNamespaceName)
+	cpNamespaceSnap, err := specsClient.Collection("readdesires").Doc(cpNamespaceDocID).Get(ctx)
+	require.NoError(t, err, "the control-plane namespace read request must exist before the finalizer is removed")
+	var cpNamespaceDesire kubeapplier.ReadDesire
+	require.NoError(t, cpNamespaceSnap.DataTo(&cpNamespaceDesire))
+	require.Equal(t, project, cpNamespaceDesire.Spec.ManagementCluster)
+	require.Equal(t, groupKey, cpNamespaceDesire.Spec.GroupKey)
+	require.Equal(t, "namespaces", cpNamespaceDesire.Spec.TargetItem.Resource)
+	require.Equal(t, cpNamespaceName, cpNamespaceDesire.Spec.TargetItem.Name)
+
+	// While no read has been reported yet, deletion stays pending.
+	result, err = r.Reconcile(ctx, clusterReq(cluster.Name))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.False(t, storeClient.updateCalled, "Cluster finalizer must remain while the control-plane namespace is unobserved")
+
+	// A fresh, successful read that still sees the namespace keeps the
+	// finalizer on.
+	presentDesire := cpNamespaceDesire
+	presentDesire.Status = kubeapplier.ReadDesireStatus{
+		Conditions: []metav1.Condition{{
+			Type:   kubeapplier.ConditionTypeSuccessful,
+			Status: metav1.ConditionTrue,
+			Reason: "NoErrors",
+		}},
+		ObservedDesireUpdateTime: cpNamespaceSnap.UpdateTime,
+	}
+	_, err = statusClient.Collection("readdesires").Doc(cpNamespaceDocID).Set(ctx, map[string]any{
+		"spec":   presentDesire.Spec,
+		"status": presentDesire.Status,
+		// KubeContent is stored at the document root, like kube-applier-gcp stores it.
+		"status_kubeContent": map[string]any{"kind": "Namespace"},
+	})
+	require.NoError(t, err)
+
+	result, err = r.Reconcile(ctx, clusterReq(cluster.Name))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.False(t, storeClient.updateCalled, "Cluster finalizer must remain while the control-plane namespace is present")
+
+	// A failed read says nothing about the namespace and keeps the finalizer on.
+	cpNamespaceDesire.Status = kubeapplier.ReadDesireStatus{
+		Conditions: []metav1.Condition{{
+			Type:    kubeapplier.ConditionTypeSuccessful,
+			Status:  metav1.ConditionFalse,
+			Reason:  "KubeAPIError",
+			Message: "boom",
+		}},
+		ObservedDesireUpdateTime: cpNamespaceSnap.UpdateTime,
+	}
+	_, err = statusClient.Collection("readdesires").Doc(cpNamespaceDocID).Set(ctx, cpNamespaceDesire)
+	require.NoError(t, err)
+
+	result, err = r.Reconcile(ctx, clusterReq(cluster.Name))
+	require.NoError(t, err)
+	require.Equal(t, 15*time.Second, result.RequeueAfter)
+	require.False(t, storeClient.updateCalled, "Cluster finalizer must remain while the namespace read fails")
+
+	// Simulate kube-applier-gcp reading the namespace and finding it gone.
+	cpNamespaceDesire.Status = kubeapplier.ReadDesireStatus{
+		Conditions: []metav1.Condition{{
+			Type:   kubeapplier.ConditionTypeSuccessful,
+			Status: metav1.ConditionTrue,
+			Reason: "NoErrors",
+		}},
+		ObservedDesireUpdateTime: cpNamespaceSnap.UpdateTime,
+	}
+	_, err = statusClient.Collection("readdesires").Doc(cpNamespaceDocID).Set(ctx, cpNamespaceDesire)
+	require.NoError(t, err)
+
 	result, err = r.Reconcile(ctx, clusterReq(cluster.Name))
 	require.NoError(t, err)
 	require.Zero(t, result.RequeueAfter)
 	require.True(t, storeClient.updateCalled)
 	updated := storeClient.updated.(*privatev1.Cluster)
 	require.NotContains(t, updated.Finalizers, constants.FinalizerCluster)
+
+	// Cleanup removed the DeleteDesire specs, and the release removed the
+	// control-plane namespace read request.
+	deleteSnaps, err := specsClient.Collection("deletedesires").
+		Where("spec.groupKey", "==", groupKey).
+		Documents(ctx).GetAll()
+	require.NoError(t, err)
+	require.Empty(t, deleteSnaps, "cleanup must remove the DeleteDesires along with the finalizer")
+	readSnaps, err := specsClient.Collection("readdesires").
+		Where("spec.groupKey", "==", groupKey).
+		Documents(ctx).GetAll()
+	require.NoError(t, err)
+	require.Empty(t, readSnaps, "the release must remove the control-plane namespace read request")
 }

@@ -22,6 +22,7 @@ import (
 	fstransport "github.com/openshift-online/gecko/controllers/client/transport/firestore"
 	"github.com/openshift-online/gecko/controllers/util/logger"
 	"github.com/openshift-online/kube-applier-gcp/pkg/api/kubeapplier"
+	"github.com/openshift-online/kube-applier-gcp/pkg/desireid"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -551,6 +552,140 @@ func TestIntegration_GetDeleteStatus_IsolatesByGroupKey(t *testing.T) {
 	assert.True(t, status.AllSuccessful)
 	assert.Zero(t, status.PendingCount)
 	assert.Equal(t, 1, status.TotalCount)
+}
+
+// TestIntegration_GetStatus_ReportsObservedAbsence verifies the confirmed
+// absence surface the Cluster finalizer's control-plane namespace gate waits
+// on: GetStatus reports a read target in ObservedAbsent only when its status
+// reflects the current ReadDesire spec revision and records a successful read
+// of no live object. A target that still exists, was read with an error, or
+// was never observed does not count, and neither does a previously confirmed
+// absence after the desire is re-registered.
+func TestIntegration_GetStatus_ReportsObservedAbsence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c := newTestClient(t)
+	defer c.Close()
+	opts := emulatorOpts(t)
+	project := uniqueIntegrationProject("absent")
+
+	specsClient, err := firestore.NewClientWithDatabase(ctx, project, "specs", opts...)
+	require.NoError(t, err)
+	closeFirestoreClient(t, specsClient)
+	statusClient, err := firestore.NewClientWithDatabase(ctx, project, "status", opts...)
+	require.NoError(t, err)
+	closeFirestoreClient(t, statusClient)
+	cleanupCollections(t, []*firestore.Client{specsClient, statusClient}, "readdesires")
+
+	absent := transport.ResourceRef{
+		Version:  "v1",
+		Resource: "namespaces",
+		Name:     fmt.Sprintf("clusters-%s-absent", testClusterID),
+	}
+	present := transport.ResourceRef{
+		Version:  "v1",
+		Resource: "namespaces",
+		Name:     fmt.Sprintf("clusters-%s-present", testClusterID),
+	}
+	readFailed := transport.ResourceRef{
+		Version:  "v1",
+		Resource: "namespaces",
+		Name:     fmt.Sprintf("clusters-%s-read-failed", testClusterID),
+	}
+	unobserved := transport.ResourceRef{
+		Version:  "v1",
+		Resource: "namespaces",
+		Name:     fmt.Sprintf("clusters-%s-unobserved", testClusterID),
+	}
+
+	require.NoError(t, c.Observe(ctx, project, testGroupKey,
+		[]transport.ResourceRef{absent, present, readFailed, unobserved}))
+
+	docID := func(ref transport.ResourceRef) string {
+		return desireid.NewDocumentID(testGroupKey, ref.Group, ref.Version, ref.Resource, ref.Namespace, ref.Name)
+	}
+	readDesire := func(ref transport.ResourceRef) kubeapplier.ReadDesire {
+		return kubeapplier.ReadDesire{
+			Spec: kubeapplier.ReadDesireSpec{
+				ManagementCluster: project,
+				GroupKey:          testGroupKey,
+				TargetItem: kubeapplier.ResourceReference{
+					Group: ref.Group, Version: ref.Version, Resource: ref.Resource,
+					Namespace: ref.Namespace, Name: ref.Name,
+				},
+			},
+		}
+	}
+	specUpdateTime := func(ref transport.ResourceRef) time.Time {
+		snap, err := specsClient.Collection("readdesires").Doc(docID(ref)).Get(ctx)
+		require.NoError(t, err)
+		return snap.UpdateTime
+	}
+	successful := kubeapplier.ReadDesireStatus{
+		Conditions: []metav1.Condition{{
+			Type:   kubeapplier.ConditionTypeSuccessful,
+			Status: metav1.ConditionTrue,
+			Reason: "NoErrors",
+		}},
+	}
+
+	// Confirmed absence: a successful read of the current revision, no live object.
+	desire := readDesire(absent)
+	desire.Status = successful
+	desire.Status.ObservedDesireUpdateTime = specUpdateTime(absent)
+	_, err = statusClient.Collection("readdesires").Doc(docID(absent)).Set(ctx, desire)
+	require.NoError(t, err)
+
+	// Still present: the same successful read, but with a live object.
+	desire = readDesire(present)
+	desire.Status = successful
+	desire.Status.ObservedDesireUpdateTime = specUpdateTime(present)
+	_, err = statusClient.Collection("readdesires").Doc(docID(present)).Set(ctx, map[string]any{
+		"spec":   desire.Spec,
+		"status": desire.Status,
+		// KubeContent is stored at the document root, like kube-applier-gcp stores it.
+		"status_kubeContent": map[string]any{"kind": "Namespace"},
+	})
+	require.NoError(t, err)
+
+	// Read error: the read of the current revision failed, saying nothing about
+	// the live object.
+	desire = readDesire(readFailed)
+	desire.Status.ObservedDesireUpdateTime = specUpdateTime(readFailed)
+	desire.Status.Conditions = []metav1.Condition{{
+		Type:    kubeapplier.ConditionTypeSuccessful,
+		Status:  metav1.ConditionFalse,
+		Reason:  "KubeAPIError",
+		Message: "boom",
+	}}
+	_, err = statusClient.Collection("readdesires").Doc(docID(readFailed)).Set(ctx, desire)
+	require.NoError(t, err)
+
+	// unobserved deliberately gets no status document.
+
+	st, err := c.GetStatus(ctx, project, testGroupKey)
+	require.NoError(t, err)
+	assert.Contains(t, st.ObservedAbsent, absent.Key())
+	assert.NotContains(t, st.ObservedAbsent, present.Key())
+	assert.NotContains(t, st.ObservedAbsent, readFailed.Key())
+	assert.NotContains(t, st.ObservedAbsent, unobserved.Key())
+	_, ok := st.ResourceStatuses[unobserved.Key()]
+	assert.True(t, ok, "an unobserved target must still have a ResourceStatuses key")
+
+	// A status that does not reflect the current spec revision does not count:
+	// re-registering the desire (the gate only registers when missing, and
+	// Observe rewrites the document, which resets its UpdateTime in production
+	// Firestore) must invalidate the older confirmation until kube-applier-gcp
+	// reads again. The emulator does not give a no-op rewrite a new UpdateTime,
+	// so the stale revision is written directly.
+	stale := readDesire(absent)
+	stale.Status = successful
+	stale.Status.ObservedDesireUpdateTime = specUpdateTime(absent).Add(-time.Second)
+	_, err = statusClient.Collection("readdesires").Doc(docID(absent)).Set(ctx, stale)
+	require.NoError(t, err)
+	st, err = c.GetStatus(ctx, project, testGroupKey)
+	require.NoError(t, err)
+	assert.NotContains(t, st.ObservedAbsent, absent.Key())
 }
 
 func TestIntegration_CleanupDeleteDesires_LeavesStatusDocumentsForKubeApplier(t *testing.T) {
