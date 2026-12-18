@@ -1,25 +1,17 @@
 package authz
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/cedar-policy/cedar-go"
-
-	"github.com/openshift-online/gecko/orlop/pkg/apiserver/storage"
-	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
 )
 
-func entitiesForUser(ctx context.Context, stores Stores, cache *EntityCache, email string) (cedar.EntityMap, error) {
-	if entities, ok := cache.Get(email); ok {
-		return entities, nil
-	}
-
-	bindings, err := roleBindingsForUser(ctx, stores, email)
-	if err != nil {
-		return nil, err
-	}
-
+// entitiesForSubject builds the Cedar entity set for one principal from
+// the authorization snapshot: the user entity with one NamespaceRole
+// parent per effective binding. It reads no stores, so the entity
+// parents, the served binding list, and the evaluated policy set always
+// come from the same snapshot generation.
+func entitiesForSubject(email string, bindings []ResolvedBinding) cedar.EntityMap {
 	userUID := cedar.NewEntityUID("User", cedar.String(email))
 	entities := cedar.EntityMap{
 		userUID: {
@@ -43,7 +35,7 @@ func entitiesForUser(ctx context.Context, stores Stores, cache *EntityCache, ema
 			}
 		}
 
-		roleUID := cedar.NewEntityUID("NamespaceRole", cedar.String(fmt.Sprintf("%s/%s/%s", binding.Namespace, binding.Spec.RoleRef.Name, binding.Name)))
+		roleUID := cedar.NewEntityUID("NamespaceRole", cedar.String(fmt.Sprintf("%s/%s/%s", binding.Namespace, binding.RoleRef.Name, binding.Name)))
 		entities[roleUID] = cedar.Entity{
 			UID:        roleUID,
 			Parents:    cedar.NewEntityUIDSet(namespaceUID),
@@ -58,26 +50,5 @@ func entitiesForUser(ctx context.Context, stores Stores, cache *EntityCache, ema
 		Attributes: cedar.NewRecord(nil),
 		Tags:       cedar.NewRecord(nil),
 	}
-
-	cache.Put(email, entities)
-	return entities, nil
-}
-
-func roleBindingsForUser(ctx context.Context, stores Stores, email string) ([]privatev1.RoleBinding, error) {
-	objects, err := listObjects(ctx, stores.RoleBindings, storage.ListOptions{
-		FieldFilters: map[string]string{"spec.subject": email},
-	}, stores.Scheme, privatev1.GroupVersion.WithKind("RoleBinding"))
-	if err != nil {
-		return nil, fmt.Errorf("list RoleBindings for principal: %w", err)
-	}
-
-	bindings := make([]privatev1.RoleBinding, 0, len(objects))
-	for _, object := range objects {
-		binding, ok := object.(*privatev1.RoleBinding)
-		if !ok {
-			return nil, fmt.Errorf("role binding store returned %T", object)
-		}
-		bindings = append(bindings, *binding)
-	}
-	return bindings, nil
+	return entities
 }

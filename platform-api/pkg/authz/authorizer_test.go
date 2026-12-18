@@ -265,6 +265,9 @@ func TestHasNamespacePermissionResolvesNamespacedRole(t *testing.T) {
 	if err := stores.RoleBindings.Create(context.Background(), binding); err != nil {
 		t.Fatal(err)
 	}
+	if err := authorizer.Reload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 
 	allowed, err := authorizer.HasNamespacePermission(context.Background(), "alice@example.com", ListClusters, "project-a")
 	if err != nil {
@@ -470,8 +473,8 @@ func TestGeneratePolicySetLogsMalformedConditionSafely(t *testing.T) {
 
 	entries := []capturedAuthorizationLog{}
 	logger := logr.FromSlogHandler(&capturedAuthorizationLogHandler{entries: &entries})
-	if _, err := generatePolicySet(context.Background(), stores, logger); err != nil {
-		t.Fatalf("generate policy set: %v", err)
+	if _, err := generateSnapshot(context.Background(), stores, logger); err != nil {
+		t.Fatalf("generate snapshot: %v", err)
 	}
 	if len(entries) != 1 {
 		t.Fatalf("log entries = %d, want one aggregate log", len(entries))

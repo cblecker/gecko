@@ -100,6 +100,9 @@ func TestStructuredBindingIsolationAndReload(t *testing.T) {
 func TestInvalidStructuredBindingCannotAdmitList(t *testing.T) {
 	stores, authorizer := newTestAuthorizer(t)
 	seedClusterListBinding(t, stores, "project-b", nil)
+	if err := authorizer.Reload(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	allowedBefore, err := authorizer.HasNamespacePermission(t.Context(), "alice@example.com", ListClusters, "project-b")
 	if err != nil || !allowedBefore {
 		t.Fatalf("valid namespace permission missing: %v %v", allowedBefore, err)

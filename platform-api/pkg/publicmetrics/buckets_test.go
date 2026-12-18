@@ -50,8 +50,11 @@ func TestBuckets_ExactPatternSet(t *testing.T) {
 	}
 
 	want := []string{
-		// 8 cluster-scoped patterns (channels, platformroles, versions,
-		// wifconfigtemplates — collection and /{name}).
+		// 10 cluster-scoped patterns (channels, platformroles, versions,
+		// wifconfigtemplates — collection and /{name}) plus
+		// selfsubjectbindings (collection and /{name}).
+		"/apis/gcp.managed.openshift.io/v1/selfsubjectbindings",
+		"/apis/gcp.managed.openshift.io/v1/selfsubjectbindings/{name}",
 		"/apis/gcp.managed.openshift.io/v1/channels",
 		"/apis/gcp.managed.openshift.io/v1/channels/{name}",
 		"/apis/gcp.managed.openshift.io/v1/platformroles",

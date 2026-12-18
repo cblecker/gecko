@@ -11,6 +11,13 @@ import (
 
 	"github.com/go-logr/logr"
 
+	"github.com/openshift-online/gecko/orlop/pkg/apiserver/storage"
+	"github.com/openshift-online/gecko/orlop/pkg/apiserver/storage/memory"
+	privatev1 "github.com/openshift-online/gecko/platform-api/api/private/v1"
+	"github.com/openshift-online/gecko/platform-api/pkg/authz"
+
+	"k8s.io/apimachinery/pkg/runtime"
+	runtimeschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/component-base/metrics/legacyregistry"
 )
 
@@ -235,5 +242,30 @@ func TestValidatePublicAuthAddress(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNewPublicAuthorizerFailsClosed(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := privatev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	stores, err := authz.NewStores(func(resourceType string, scheme *runtime.Scheme, gvk runtimeschema.GroupVersionKind) (storage.ResourceStore, error) {
+		return memory.NewMemoryStore(resourceType, scheme, gvk), nil
+	}, scheme)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The authorizer is built only for a public, authenticated server; a
+	// private-only deployment must not load policy at startup.
+	if authorizer := newPublicAuthorizer(stores, logr.Discard(), true, true); authorizer != nil {
+		t.Error("newPublicAuthorizer(disableAuth) = non-nil, want nil")
+	}
+	if authorizer := newPublicAuthorizer(stores, logr.Discard(), false, false); authorizer != nil {
+		t.Error("newPublicAuthorizer(!enablePublic) = non-nil, want nil")
+	}
+	if authorizer := newPublicAuthorizer(stores, logr.Discard(), false, true); authorizer == nil {
+		t.Error("newPublicAuthorizer(public, auth enabled) = nil, want an authorizer")
 	}
 }

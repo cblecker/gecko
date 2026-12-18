@@ -41,3 +41,27 @@ func TestGetPublicResourcesCatalogVerbs(t *testing.T) {
 		}
 	}
 }
+
+func TestGetPublicResourcesSelfSubjectBindingVerbs(t *testing.T) {
+	for _, resource := range getPublicResources() {
+		if resource.GVK.Kind != "SelfSubjectBinding" {
+			continue
+		}
+		if resource.Namespaced {
+			t.Errorf("SelfSubjectBinding is namespaced, want cluster-scoped")
+		}
+		if !resource.VerbAllowed("list") {
+			t.Errorf("SelfSubjectBinding must allow the list verb")
+		}
+		for _, verb := range []string{"get", "create", "update", "patch", "delete", "watch"} {
+			if resource.VerbAllowed(verb) {
+				t.Errorf("SelfSubjectBinding unexpectedly allows %s", verb)
+			}
+		}
+		if len(resource.AuthorizationExemptVerbs) != 0 {
+			t.Errorf("SelfSubjectBinding unexpectedly allows authorization-exempt verbs: %v", resource.AuthorizationExemptVerbs)
+		}
+		return
+	}
+	t.Errorf("public resource SelfSubjectBinding not found")
+}

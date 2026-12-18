@@ -31,6 +31,7 @@ import (
 	"github.com/openshift-online/gecko/platform-api/pkg/featureflags"
 	"github.com/openshift-online/gecko/platform-api/pkg/publicmetrics"
 	"github.com/openshift-online/gecko/platform-api/pkg/replicationguard"
+	"github.com/openshift-online/gecko/platform-api/pkg/selfsubjectbindings"
 	"github.com/openshift-online/gecko/platform-api/pkg/storagemetrics"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -252,6 +253,18 @@ func main() {
 		AllowIAMApplicationWrites:    allowIAMApplications,
 	})
 
+	// The public authorization snapshot backs both Cedar enforcement and
+	// the derived selfsubjectbindings list, so both show the same grants.
+	// It is built only when the public API is served: a private-only
+	// deployment must not fail startup on a policy read, and a nil
+	// authorizer fails closed everywhere it is consumed (empty list).
+	authorizer := newPublicAuthorizer(stores, logger, disableAuth, enablePublic)
+
+	// SelfSubjectBindings are derived, not persisted: serve them from a
+	// virtual store that synthesizes the caller's own RoleBindings from
+	// the authorization snapshot.
+	storageFactory = withDerivedStore(storageFactory, privatev1.GroupVersion.WithKind("SelfSubjectBinding"), selfsubjectbindings.NewStore(authorizer, logger))
+
 	publicResources := getPublicResources()
 	guardMiddleware, err := replicationguard.New(replicationguard.Config{
 		Enabled: writeGuard, Region: region, LeaderRegion: leaderRegion, Replicate: replicate, Resources: publicResources,
@@ -261,17 +274,17 @@ func main() {
 	}
 
 	publicMiddlewareFactory := func(_ apiserver.StorageFactory, _ *runtime.Scheme, stopCh <-chan struct{}) ([]func(http.Handler) http.Handler, error) {
+		// The derived resource's request contract (verbs, paths,
+		// selectors) is enforced even when authorization is off, so the
+		// documented status codes hold for every configuration.
+		selfSubjectBindingsContract := authz.SelfSubjectBindingsMiddleware(logger)
 		if disableAuth {
 			if writeGuard {
-				return []func(http.Handler) http.Handler{guardMiddleware}, nil
+				return []func(http.Handler) http.Handler{guardMiddleware, selfSubjectBindingsContract}, nil
 			}
-			return nil, nil
+			return []func(http.Handler) http.Handler{selfSubjectBindingsContract}, nil
 		}
 
-		authorizer, err := authz.NewAuthorizer(context.Background(), stores, logger)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load authorization policy: %w", err)
-		}
 		authorizer.StartWatching(stopCh)
 		authorization := authz.Middleware(authorizer, logger, publicResources)
 		// Run the follower write guard after authentication and before authorization
@@ -283,6 +296,7 @@ func main() {
 		return []func(http.Handler) http.Handler{
 			authn.Middleware(authn.Config{AllowDevHeader: devAuth}),
 			guardMiddleware,
+			selfSubjectBindingsContract,
 			conditionalAuthorizationMiddleware(featureFlagEvaluator, authorization, logger),
 		}, nil
 	}
@@ -410,6 +424,32 @@ func publicMetricsMiddleware(enabled bool, resources []types.ResourceInfo) []fun
 	}
 	return []func(http.Handler) http.Handler{
 		publicmetrics.Middleware(publicmetrics.Config{Resources: resources}),
+	}
+}
+
+// newPublicAuthorizer builds the authorization snapshot holder shared by
+// Cedar enforcement and the derived selfsubjectbindings store. It returns
+// nil when the public API is not served or auth is disabled; consumers
+// fail closed on a nil authorizer.
+func newPublicAuthorizer(stores authz.Stores, logger logr.Logger, disableAuth, enablePublic bool) *authz.Authorizer {
+	if disableAuth || !enablePublic {
+		return nil
+	}
+	authorizer, err := authz.NewAuthorizer(context.Background(), stores, logger)
+	if err != nil {
+		log.Fatalf("Failed to load authorization policy: %v", err)
+	}
+	return authorizer
+}
+
+// withDerivedStore wraps the storage factory so the given kind is served
+// by the given derived store instead of a persisted backend.
+func withDerivedStore(base apiserver.StorageFactory, gvk runtimeschema.GroupVersionKind, derived storage.ResourceStore) apiserver.StorageFactory {
+	return func(resourceType string, s *runtime.Scheme, gvkCandidate runtimeschema.GroupVersionKind) (storage.ResourceStore, error) {
+		if gvkCandidate == gvk {
+			return derived, nil
+		}
+		return base(resourceType, s, gvkCandidate)
 	}
 }
 
