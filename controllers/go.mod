@@ -4,7 +4,7 @@ go 1.26.4
 
 require (
 	cloud.google.com/go/firestore v1.30.0
-	cloud.google.com/go/secretmanager v1.25.0
+	cloud.google.com/go/secretmanager v1.26.0
 	github.com/go-logr/logr v1.4.4
 	github.com/openshift-online/gecko/platform-api v0.1.1
 	github.com/openshift-online/kube-applier-gcp v0.0.0-20261217205441-f5e7700623eb
