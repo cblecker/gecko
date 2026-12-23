@@ -25,6 +25,7 @@ func helmTemplateOutput(t *testing.T, chart string, sets []string, showOnly stri
 		"--set", "gateway.enabled=false",
 		"--set", "esp.enabled=false",
 		"--set", "publicApi.bindAddress=0.0.0.0",
+		"--set", "image.tag=0ea5e7c",
 	}
 	for _, set := range sets {
 		args = append(args, "--set", set)
@@ -45,7 +46,7 @@ func TestWIFConfigTemplateHelmRendering(t *testing.T) {
 		t.Skip("set HELM_BIN to run the local Helm packaging integration check")
 	}
 	for _, verified := range []string{"false", "true"} {
-		cmd := exec.CommandContext(t.Context(), helm, "template", "wif-phase1", wifChartPath, "--set", "gateway.enabled=false", "--set", "esp.enabled=false", "--set", "publicApi.bindAddress=0.0.0.0", "--set", "wifConfigTemplates.enabled=true", "--set", "wifConfigTemplates.entries[0].name=5.0.0", "--set", "wifConfigTemplates.entries[0].verified="+verified, "--show-only", "templates/wifconfigtemplates.yaml")
+		cmd := exec.CommandContext(t.Context(), helm, "template", "wif-phase1", wifChartPath, "--set", "gateway.enabled=false", "--set", "esp.enabled=false", "--set", "publicApi.bindAddress=0.0.0.0", "--set", "image.tag=0ea5e7c", "--set", "wifConfigTemplates.enabled=true", "--set", "wifConfigTemplates.entries[0].name=5.0.0", "--set", "wifConfigTemplates.entries[0].verified="+verified, "--show-only", "templates/wifconfigtemplates.yaml")
 		data, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("Helm render: %v: %s", err, data)

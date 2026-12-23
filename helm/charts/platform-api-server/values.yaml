@@ -3,12 +3,10 @@ replicaCount: 1
 image:
   registry: us-docker.pkg.dev
   repository: gcp-hcp-commons/gcp-hcp-images/gecko-platform-api-server
-  # Default to a migration-capable image: 365ddef (set in 67f1768, meant to be
-  # bumped by MintMaker/Renovate, which never happened) predates --migrate-only
-  # and would crashloop the migration Job on a fresh install with Spanner
-  # enabled and no override (gcp-hcp-infra#3113). Konflux-built images are
-  # tagged with merge-commit short SHAs; bump as main moves forward.
-  tag: "0ea5e7c"
+  # Production injects the deployed revision ($ARGOCD_APP_REVISION_SHORT);
+  # the empty default makes a fresh install fail the render instead of
+  # deploying a stale default (gcp-hcp-infra#3113).
+  tag: ""
   pullPolicy: Always
 
 nameOverride: ""
